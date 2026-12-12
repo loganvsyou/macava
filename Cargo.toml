@@ -1,0 +1,21 @@
+[package]
+name = "macava"
+version = "0.1.0"
+edition = "2021"
+description = "A cava-style terminal audio visualizer for macOS"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/loganvsyou/macava"
+
+[dependencies]
+anyhow = "1"
+cpal = "0.15"
+crossterm = "0.28"
+rustfft = "6"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+core-foundation = "0.10"
+objc2 = "0.6"
+
+[profile.release]
+lto = true
+codegen-units = 1
