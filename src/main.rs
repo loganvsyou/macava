@@ -3,6 +3,7 @@ mod config;
 mod dsp;
 mod render;
 mod tap;
+mod touchbar;
 
 use anyhow::{bail, Context, Result};
 use crossterm::{
@@ -34,6 +35,8 @@ OPTIONS:
   -f, --fps <N>          Frames per second             [default: 60]
       --low <HZ>         Lowest frequency shown        [default: 50]
       --high <HZ>        Highest frequency shown       [default: 12000]
+  -t, --touchbar         Show the visualizer on the Touch Bar instead
+                         (bar width and gap count as 2 points each)
   -p, --probe            Print capture levels for 5 s (troubleshooting)
   -m, --monstercat       Smooth bars into each other
   -c, --colors <HEX,..>  Gradient bottom->top, e.g. '#8ec07c,#fabd2f,#fb4934'
@@ -48,6 +51,7 @@ KEYS: q / Esc quit, m toggle monstercat, r reconnect system audio";
 struct Args {
     list: bool,
     probe: bool,
+    touchbar: bool,
     device: Option<String>,
     bar_width: u16,
     gap: u16,
@@ -72,6 +76,7 @@ fn parse_args() -> Result<Args> {
     let mut a = Args {
         list: false,
         probe: false,
+        touchbar: false,
         device: None,
         bar_width: 2,
         gap: 1,
@@ -122,6 +127,7 @@ fn parse_args() -> Result<Args> {
         match arg.as_str() {
             "-l" | "--list" => a.list = true,
             "-p" | "--probe" => a.probe = true,
+            "-t" | "--touchbar" => a.touchbar = true,
             "-d" | "--device" => a.device = Some(val("--device")?),
             "-w" | "--bar-width" => a.bar_width = val("--bar-width")?.parse()?,
             "-g" | "--gap" => a.gap = val("--gap")?.parse()?,
@@ -187,6 +193,14 @@ fn main() -> Result<()> {
         args.fps as f32,
     );
     analyzer.monstercat = args.monstercat;
+
+    if args.touchbar {
+        let layout = touchbar::Layout {
+            bar_width: args.bar_width as f64 * 2.0,
+            gap: args.gap as f64 * 2.0,
+        };
+        return touchbar::run(&mut capture, &mut analyzer, &args.colors, layout, args.fps);
+    }
 
     terminal::enable_raw_mode()?;
     let mut out = BufWriter::with_capacity(1 << 16, stdout());
