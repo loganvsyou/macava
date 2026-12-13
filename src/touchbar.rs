@@ -14,10 +14,10 @@ use core_foundation::base::{CFType, CFTypeRef, TCFType};
 use core_foundation::string::CFString;
 use objc2::encode::{Encode, Encoding, RefEncode};
 use objc2::rc::{autoreleasepool, Allocated, Retained};
-use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
+use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
 use objc2::{msg_send, sel};
 use std::ffi::{c_char, c_void, CStr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,8 @@ const BAR_AREA_WIDTH: f64 = 1000.0;
 /// The Touch Bar is 30 points tall.
 const BAR_AREA_HEIGHT: f64 = 30.0;
 const ITEM_ID: &str = "io.github.loganvsyou.macava.bars";
+/// A left-to-right swipe at least this long (in points) stops macava.
+const SWIPE_DISTANCE: f64 = 400.0;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -99,6 +101,94 @@ fn cg_color((r, g, b): Rgb) -> CFType {
     unsafe { CFType::wrap_under_create_rule(CGColorCreateSRGB(f(r), f(g), f(b), 1.0) as CFTypeRef) }
 }
 
+// ---- Swipe-to-stop -------------------------------------------------------
+//
+// AppKit delivers Touch Bar touches to the view under the finger through
+// -touchesBegan/Moved/Ended/CancelledWithEvent:, so the bar view is a small
+// NSView subclass registered at runtime. The callbacks run on the main
+// thread inside our event pump; they record where a touch started and set
+// SWIPE_STOP once it has travelled far enough to the right.
+
+const NO_TOUCH: u64 = u64::MAX;
+static SWIPE_START_X: AtomicU64 = AtomicU64::new(NO_TOUCH);
+static SWIPE_STOP: AtomicBool = AtomicBool::new(false);
+
+const PHASE_BEGAN: usize = 1 << 0;
+const PHASE_MOVED: usize = 1 << 1;
+const PHASE_ENDED: usize = 1 << 3;
+const TOUCH_TYPE_MASK_DIRECT: usize = 1 << 0;
+
+/// True when a touch that started at `start_x` and is now at `x` counts as a
+/// left-to-right swipe.
+fn is_stop_swipe(start_x: f64, x: f64) -> bool {
+    x - start_x >= SWIPE_DISTANCE
+}
+
+/// x position (in the view) of a touch in `phase`, if any.
+unsafe fn touch_x(view: *mut AnyObject, event: *mut AnyObject, phase: usize) -> Option<f64> {
+    if event.is_null() {
+        return None;
+    }
+    let touches: *mut AnyObject = msg_send![event, touchesMatchingPhase: phase, inView: view];
+    if touches.is_null() {
+        return None;
+    }
+    let touch: *mut AnyObject = msg_send![touches, anyObject];
+    if touch.is_null() {
+        return None;
+    }
+    let p: CGPoint = msg_send![touch, locationInView: view];
+    Some(p.x)
+}
+
+fn check_swipe(x: f64) {
+    let start = SWIPE_START_X.load(Ordering::Relaxed);
+    if start != NO_TOUCH && is_stop_swipe(f64::from_bits(start), x) {
+        SWIPE_STOP.store(true, Ordering::Relaxed);
+    }
+}
+
+unsafe extern "C-unwind" fn touches_began(this: *mut AnyObject, _: Sel, event: *mut AnyObject) {
+    if let Some(x) = touch_x(this, event, PHASE_BEGAN) {
+        SWIPE_START_X.store(x.to_bits(), Ordering::Relaxed);
+    }
+}
+
+unsafe extern "C-unwind" fn touches_moved(this: *mut AnyObject, _: Sel, event: *mut AnyObject) {
+    if let Some(x) = touch_x(this, event, PHASE_MOVED) {
+        check_swipe(x);
+    }
+}
+
+unsafe extern "C-unwind" fn touches_ended(this: *mut AnyObject, _: Sel, event: *mut AnyObject) {
+    if let Some(x) = touch_x(this, event, PHASE_ENDED) {
+        check_swipe(x);
+    }
+    SWIPE_START_X.store(NO_TOUCH, Ordering::Relaxed);
+}
+
+unsafe extern "C-unwind" fn touches_cancelled(_: *mut AnyObject, _: Sel, _: *mut AnyObject) {
+    SWIPE_START_X.store(NO_TOUCH, Ordering::Relaxed);
+}
+
+/// NSView subclass that reports Touch Bar swipes.
+fn swipe_view_class() -> Result<&'static AnyClass> {
+    if let Some(cls) = AnyClass::get(c"MacavaSwipeView") {
+        return Ok(cls);
+    }
+    let Some(mut builder) = ClassBuilder::new(c"MacavaSwipeView", class(c"NSView")?) else {
+        bail!("could not create the Touch Bar view class");
+    };
+    type TouchFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject);
+    unsafe {
+        builder.add_method(sel!(touchesBeganWithEvent:), touches_began as TouchFn);
+        builder.add_method(sel!(touchesMovedWithEvent:), touches_moved as TouchFn);
+        builder.add_method(sel!(touchesEndedWithEvent:), touches_ended as TouchFn);
+        builder.add_method(sel!(touchesCancelledWithEvent:), touches_cancelled as TouchFn);
+    }
+    Ok(builder.register())
+}
+
 pub struct Layout {
     pub bar_width: f64,
     pub gap: f64,
@@ -133,9 +223,10 @@ pub fn run(capture: &mut Capture, analyzer: &mut Analyzer, colors: &[Rgb], layou
 
         // The view that will sit on the Touch Bar.
         let bounds = rect(0.0, 0.0, BAR_AREA_WIDTH, BAR_AREA_HEIGHT);
-        let alloc: Allocated<AnyObject> = msg_send![class(c"NSView")?, alloc];
+        let alloc: Allocated<AnyObject> = msg_send![swipe_view_class()?, alloc];
         let view: Retained<AnyObject> = msg_send![alloc, initWithFrame: bounds];
         let _: () = msg_send![&*view, setWantsLayer: true];
+        let _: () = msg_send![&*view, setAllowedTouchTypes: TOUCH_TYPE_MASK_DIRECT];
         let anchor: *mut AnyObject = msg_send![&*view, widthAnchor];
         let constraint: *mut AnyObject = msg_send![anchor, constraintEqualToConstant: BAR_AREA_WIDTH];
         let _: () = msg_send![constraint, setActive: true];
@@ -194,7 +285,7 @@ pub fn run(capture: &mut Capture, analyzer: &mut Analyzer, colors: &[Rgb], layou
         } else {
             let _: () = msg_send![touch_bar_cls, presentSystemModalFunctionBar: &*touch_bar, systemTrayItemIdentifier: ident_obj];
         }
-        println!("Showing on the Touch Bar. Press Ctrl-C to stop.");
+        println!("Showing on the Touch Bar. Swipe left to right across it, or press Ctrl-C, to stop.");
 
         // Our own run loop: pump AppKit events, then redraw at `fps`.
         let ca_transaction = class(c"CATransaction")?;
@@ -204,7 +295,7 @@ pub fn run(capture: &mut Capture, analyzer: &mut Analyzer, colors: &[Rgb], layou
         let frame = Duration::from_secs_f64(1.0 / fps as f64);
         let mut samples = vec![0.0f32; 4096];
 
-        while !stop.load(Ordering::SeqCst) {
+        while !stop.load(Ordering::SeqCst) && !SWIPE_STOP.load(Ordering::Relaxed) {
             let start = Instant::now();
             autoreleasepool(|_| {
                 loop {
@@ -248,4 +339,18 @@ pub fn run(capture: &mut Capture, analyzer: &mut Analyzer, colors: &[Rgb], layou
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_long_rightward_swipes_stop() {
+        assert!(is_stop_swipe(50.0, 50.0 + SWIPE_DISTANCE));
+        assert!(is_stop_swipe(0.0, 1000.0));
+        assert!(!is_stop_swipe(100.0, 100.0)); // tap
+        assert!(!is_stop_swipe(100.0, 300.0)); // short drag
+        assert!(!is_stop_swipe(900.0, 100.0)); // right-to-left
+    }
 }

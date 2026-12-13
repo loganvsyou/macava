@@ -19,7 +19,7 @@ macava                    # visualize everything the Mac is playing
 macava -m                 # ...with monstercat smoothing
 macava --list             # list sources
 macava -d microphone      # visualize an input device instead
-macava --touchbar         # show it on the Touch Bar (Ctrl-C to stop)
+macava --touchbar         # show it on the Touch Bar (swipe right or Ctrl-C to stop)
 macava --probe            # print capture levels (troubleshooting)
 macava --help             # all options
 ```
@@ -32,7 +32,8 @@ On Macs with a Touch Bar, `macava --touchbar` draws the visualizer across the
 whole Touch Bar instead of the terminal, using the same colours and options
 (`bar_width` and `gap` count as 2 points each). It uses the same private
 "system modal" Touch Bar API as MTMR and Pock, so it shows even while another
-app is in front, and it temporarily covers those tools until you press Ctrl-C.
+app is in front, and it temporarily covers those tools until you stop it:
+swipe left to right across the Touch Bar, or press Ctrl-C.
 
 ## Config
 
