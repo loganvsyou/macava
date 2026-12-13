@@ -6,7 +6,13 @@ Requires macOS 14.2 or newer for system audio capture.
 
 ## Install
 
-With [Rust](https://rustup.rs) installed:
+With [Homebrew](https://brew.sh):
+
+```sh
+brew install loganvsyou/tap/macava
+```
+
+Or with [Rust](https://rustup.rs):
 
 ```sh
 cargo install --git https://github.com/loganvsyou/macava
